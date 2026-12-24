@@ -364,13 +364,34 @@ function getExtension(fileName) {
     return fileName.substring(dotIndex + 1).toLowerCase();
 }
 
+function findDuplicateSourceKeys(sourceFiles) {
+    var seen = {};
+    var duplicates = {};
+    var i;
+    var key;
+
+    // バッチを開始する前に同期元全体の重複を調べます。File の参照は保持しません。
+    for (i = 0; i < sourceFiles.length; i++) {
+        key = getIndexKey(sourceFiles[i].name);
+        if (seen[key]) {
+            duplicates[key] = true;
+        } else {
+            seen[key] = true;
+        }
+    }
+
+    return duplicates;
+}
+
 function syncRatings(sourceFiles, targetIndex, direction, onComplete) {
     var result = createResult(sourceFiles.length, direction);
+    var duplicateSourceKeys = findDuplicateSourceKeys(sourceFiles);
     var session;
     var sessionId;
 
     if (!canScheduleTasks()) {
-        syncRatingsSynchronously(sourceFiles, targetIndex, result);
+        syncRatingsSynchronously(sourceFiles, targetIndex, duplicateSourceKeys, result);
+        duplicateSourceKeys = null;
         sourceFiles = null;
         targetIndex = null;
         collectRatingSyncGarbage();
@@ -384,6 +405,7 @@ function syncRatings(sourceFiles, targetIndex, direction, onComplete) {
         cursor: 0,
         sourceFiles: sourceFiles,
         targetIndex: targetIndex,
+        duplicateSourceKeys: duplicateSourceKeys,
         result: result,
         onComplete: onComplete
     };
@@ -418,7 +440,7 @@ function processRatingSyncBatch(sessionId) {
 
     try {
         while (session.cursor < session.sourceFiles.length && processedCount < SYNC_JPG_RATING_TO_RAW_CONFIG.batchSize) {
-            processRatingSyncFile(session.sourceFiles[session.cursor], session.targetIndex, session.result);
+            processRatingSyncFile(session.sourceFiles[session.cursor], session.targetIndex, session.duplicateSourceKeys, session.result);
             session.sourceFiles[session.cursor] = null;
             session.cursor++;
             processedCount++;
@@ -453,6 +475,7 @@ function releaseRatingSyncSession(session) {
     delete SYNC_JPG_RATING_TO_RAW_SESSIONS[session.id];
     session.sourceFiles = null;
     session.targetIndex = null;
+    session.duplicateSourceKeys = null;
     session.onComplete = null;
     session.result = null;
 }
@@ -463,11 +486,11 @@ function collectRatingSyncGarbage() {
     }
 }
 
-function syncRatingsSynchronously(sourceFiles, targetIndex, result) {
+function syncRatingsSynchronously(sourceFiles, targetIndex, duplicateSourceKeys, result) {
     var i;
 
     for (i = 0; i < sourceFiles.length; i++) {
-        processRatingSyncFile(sourceFiles[i], targetIndex, result);
+        processRatingSyncFile(sourceFiles[i], targetIndex, duplicateSourceKeys, result);
         sourceFiles[i] = null;
         if ((i + 1) % SYNC_JPG_RATING_TO_RAW_CONFIG.batchSize == 0) {
             collectRatingSyncGarbage();
@@ -476,7 +499,7 @@ function syncRatingsSynchronously(sourceFiles, targetIndex, result) {
     collectRatingSyncGarbage();
 }
 
-function processRatingSyncFile(sourceFile, targetIndex, result) {
+function processRatingSyncFile(sourceFile, targetIndex, duplicateSourceKeys, result) {
     var key;
     var targetCandidates;
     var targetFile;
@@ -484,8 +507,19 @@ function processRatingSyncFile(sourceFile, targetIndex, result) {
     var targetRating;
     var sourceThumbnail;
     var targetThumbnail;
+    var errorStage;
 
     key = getIndexKey(sourceFile.name);
+
+    // 同期元の重複を優先して判定し、いずれの候補も読み書きしません。
+    if (duplicateSourceKeys[key]) {
+        result.multipleSourceCount++;
+        if (result.multipleSourceFiles.length < SYNC_JPG_RATING_TO_RAW_CONFIG.maxReportItems) {
+            addReportItem(result.multipleSourceFiles, getDisplayName(sourceFile));
+        }
+        return;
+    }
+
     targetCandidates = targetIndex[key];
 
     if (targetCandidates == null || targetCandidates.length == 0) {
@@ -510,9 +544,11 @@ function processRatingSyncFile(sourceFile, targetIndex, result) {
     targetFile = targetCandidates[0];
 
     try {
+        errorStage = "同期元のレーティングの読み取り";
         sourceThumbnail = new Thumbnail(sourceFile);
         sourceRating = getThumbnailRating(sourceThumbnail);
         sourceThumbnail = null;
+        errorStage = "同期先のレーティングの読み取り";
         targetThumbnail = new Thumbnail(targetFile);
         targetRating = getThumbnailRating(targetThumbnail);
 
@@ -521,6 +557,7 @@ function processRatingSyncFile(sourceFile, targetIndex, result) {
             return;
         }
 
+        errorStage = "同期先のレーティングの書き込み";
         setThumbnailRating(targetThumbnail, sourceRating);
         result.updatedCount++;
     } catch (error) {
@@ -528,7 +565,7 @@ function processRatingSyncFile(sourceFile, targetIndex, result) {
         if (result.errorFiles.length < SYNC_JPG_RATING_TO_RAW_CONFIG.maxReportItems) {
             addReportItem(
                 result.errorFiles,
-                getDisplayName(sourceFile) + " -> " + getDisplayName(targetFile) + ": " + getErrorMessage(error)
+                getDisplayName(sourceFile) + " -> " + getDisplayName(targetFile) + ": " + errorStage + ": " + getErrorMessage(error)
             );
         }
     } finally {
@@ -550,10 +587,12 @@ function showResult(result) {
     lines.push("更新件数: " + result.updatedCount);
     lines.push("同一レーティングのため更新しなかった件数: " + result.skippedSameRatingCount);
     lines.push(result.targetLabel + "が見つからなかった件数: " + result.notFoundCount);
+    lines.push("同期元に複数の" + result.sourceLabel + "候補があるためスキップした件数: " + result.multipleSourceCount);
     lines.push("複数" + result.targetLabel + "候補のためスキップした件数: " + result.multipleCount);
     lines.push("エラー件数: " + result.errorCount);
 
     appendReportSection(lines, result.targetLabel + "が見つからなかったファイル", result.notFoundFiles, result.notFoundCount);
+    appendReportSection(lines, "同期元に複数の" + result.sourceLabel + "候補があるためスキップしたファイル", result.multipleSourceFiles, result.multipleSourceCount);
     appendReportSection(lines, "複数" + result.targetLabel + "候補のためスキップしたファイル", result.multipleFiles, result.multipleCount);
     appendReportSection(lines, "エラーが発生したファイル", result.errorFiles, result.errorCount);
 
@@ -569,9 +608,11 @@ function createResult(sourceCount, direction) {
         updatedCount: 0,
         skippedSameRatingCount: 0,
         notFoundCount: 0,
+        multipleSourceCount: 0,
         multipleCount: 0,
         errorCount: 0,
         notFoundFiles: [],
+        multipleSourceFiles: [],
         multipleFiles: [],
         errorFiles: [],
         sourceFolder: null,
@@ -611,7 +652,7 @@ function getThumbnailMetadataRating(thumbnail) {
     // 読み取り失敗を未評価と扱うと、同期先の評価を誤って消してしまいます。
     var metadata = thumbnail.synchronousMetadata;
 
-    if (metadata == null) {
+    if (metadata == null || typeof metadata != "object") {
         throw new Error("レーティングのメタデータを取得できませんでした。");
     }
 
@@ -626,18 +667,48 @@ function setThumbnailRating(thumbnail, rating) {
 
 function normalizeRating(rating) {
     var normalized;
+    var decimal;
+    var whole;
+    var fraction;
+    var nonzeroFraction;
 
-    if (rating === undefined || rating === null || rating === "") {
+    // XMP の Rating プロパティが存在しないときだけ未評価として扱います。
+    if (rating === undefined) {
         return 0;
     }
 
-    normalized = Number(rating);
-
-    if (isNaN(normalized)) {
-        return 0;
+    if (typeof rating == "number") {
+        normalized = rating;
+    } else if (typeof rating == "string") {
+        // XMP Real は符号付き十進数です。Number() の暗黙変換は使いません。
+        decimal = /^([+-]?)([0-9]*)(?:\.([0-9]+))?$/.exec(rating);
+        if (decimal == null || decimal[0] !== rating || (decimal[2] == "" && !decimal[3])) {
+            throw new Error("レーティング値が不正です。");
+        }
+        // 浮動小数点変換で範囲外の値が 0・5・-1 に丸められることも防ぎます。
+        whole = decimal[2].replace(/^0+/, "") || "0";
+        fraction = decimal[3] || "";
+        nonzeroFraction = /[1-9]/.test(fraction);
+        if (decimal[1] == "-") {
+            if ((whole != "0" && whole != "1") || nonzeroFraction) {
+                throw new Error("レーティング値が範囲外です。");
+            }
+        } else if (whole.length > 1 || Number(whole) > 5 || (whole == "5" && nonzeroFraction)) {
+            throw new Error("レーティング値が範囲外です。");
+        }
+        normalized = Number(rating);
+        if (normalized === 0 && nonzeroFraction) {
+            throw new Error("レーティング値を正確に変換できませんでした。");
+        }
+    } else {
+        throw new Error("レーティング値が不正です。");
     }
 
-    return normalized;
+    if (!isFinite(normalized) || (normalized != -1 && (normalized < 0 || normalized > 5))) {
+        throw new Error("レーティング値が範囲外です。");
+    }
+
+    return normalized === 0 ? 0 : normalized;
 }
 
 function addReportItem(items, value) {
